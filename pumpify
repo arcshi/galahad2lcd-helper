@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+# pumpify — interactive content library for the Lian Li Galahad II LCD
+#
+# Launches a menu that shows files in ~/Pictures/pumpify/, lets you post
+# them to the pump, or transcode new sources into the library.
+#
+# Also supports direct command-line mode for scripting:
+#   pumpify push <file>     Push a specific file to the pump
+#   pumpify                 Launch interactive menu
+
+set -euo pipefail
+
+# ─── Configuration ────────────────────────────────────────────────────
+LIBRARY="$HOME/Pictures/pumpify"
+STAGING="$HOME/.pumpify-staging"  # proven short-path staging folder
+CONFIG_FILE="/etc/default/galahad2lcd"
+SERVICE="galahad2lcd.service"
+
+# Validated pump constraints
+RES=480
+FPS=24
+DURATION_SEC=45
+SIZE_WARN_BYTES=$((2621440))     # 2.5 MB — warn above
+SIZE_BLOCK_BYTES=$((3670016))    # 3.5 MB — block above
+VERSION="1.0.0"
+
+# ─── ANSI colors ──────────────────────────────────────────────────────
+B='\033[1m'     # bold
+R='\033[0;31m'  # red
+Y='\033[0;33m'  # yellow
+G='\033[0;32m'  # green
+C='\033[0;36m'  # cyan
+D='\033[2m'     # dim
+N='\033[0m'     # reset
+
+# ─── Helpers ──────────────────────────────────────────────────────────
+die() { echo -e "${R}Error:${N} $*" >&2; exit 1; }
+
+require_cmd() {
+    command -v "$1" &>/dev/null || die "'$1' required. Install: sudo apt install $2"
+}
+
+# Return file FPS as "24/1" style string
+get_fps() {
+    ffprobe -v error -show_streams "$1" 2>/dev/null | grep -m1 '^r_frame_rate=' | cut -d= -f2
+}
+
+# Return file resolution as "WxH"
+get_res() {
+    local w h
+    w=$(ffprobe -v error -show_streams "$1" 2>/dev/null | grep -m1 '^width=' | cut -d= -f2)
+    h=$(ffprobe -v error -show_streams "$1" 2>/dev/null | grep -m1 '^height=' | cut -d= -f2)
+    echo "${w}x${h}"
+}
+
+# Return file size in bytes
+get_size() { stat -c %s "$1"; }
+
+# Format bytes as "1.72 MB"
+fmt_mb() {
+    awk "BEGIN {printf \"%.2f\", $1 / 1048576}"
+}
+
+# Check all pump safety constraints. Outputs warning text (may be empty).
+# Sets global FAIL=1 if a hard block applies.
+inspect_file() {
+    local file="$1"
+    local fps size res warnings=""
+    FAIL=0
+
+    fps=$(get_fps "$file")
+    size=$(get_size "$file")
+    res=$(get_res "$file")
+
+    # Hard blocks
+    if [ "$fps" != "${FPS}/1" ]; then
+        warnings+="${R}BLOCK: not ${FPS}fps (is $fps)${N} "
+        FAIL=1
+    fi
+    if [ "$size" -gt "$SIZE_BLOCK_BYTES" ]; then
+        warnings+="${R}BLOCK: >$(fmt_mb $SIZE_BLOCK_BYTES) MB${N} "
+        FAIL=1
+    fi
+
+    # Soft warnings
+    if [ "$size" -gt "$SIZE_WARN_BYTES" ] && [ "$size" -le "$SIZE_BLOCK_BYTES" ]; then
+        warnings+="${Y}WARN: >$(fmt_mb $SIZE_WARN_BYTES) MB${N} "
+    fi
+    if [ "$res" != "${RES}x${RES}" ]; then
+        warnings+="${Y}WARN: not ${RES}×${RES}${N} "
+    fi
+
+    echo -e "$warnings"
+}
+
+# ─── Push to pump ─────────────────────────────────────────────────────
+push_to_pump() {
+    local file="$1"
+
+    # Re-verify constraints (don't push blocked files)
+    local fps size
+    fps=$(get_fps "$file")
+    size=$(get_size "$file")
+
+    if [ "$fps" != "${FPS}/1" ]; then
+        die "Cannot push: file is $fps, must be ${FPS}/1 (30fps always crashes pump)"
+    fi
+    if [ "$size" -gt "$SIZE_BLOCK_BYTES" ]; then
+        die "Cannot push: file is $(fmt_mb $size) MB, must be ≤$(fmt_mb $SIZE_BLOCK_BYTES) MB"
+    fi
+
+    mkdir -p "$STAGING"
+
+    # Clear staging
+    rm -f "$STAGING"/*.mp4 "$STAGING"/*.gif "$STAGING"/*.png \
+          "$STAGING"/*.jpg "$STAGING"/*.jpeg "$STAGING"/*.webp \
+          "$STAGING"/*.bmp "$STAGING"/*.webm "$STAGING"/*.mov \
+          "$STAGING"/*.mkv "$STAGING"/*.avi 2>/dev/null || true
+
+    # Copy to staging (short path is the magic for reliable swaps)
+    local basename="$(basename "$file")"
+    local staged="$STAGING/$basename"
+    cp "$file" "$staged"
+
+    # Update config
+    local escaped="${staged//\'/\'\\\'\'}"
+    local new_line="MYAPP_ARGS=\"--input '$escaped' --rotate 0\""
+    local safe_line="${new_line//&/\\&}"
+
+    echo -e "${C}→${N} Pointing service at staged file..."
+    sudo sed -i "s|^MYAPP_ARGS=.*|$safe_line|" "$CONFIG_FILE" \
+        || die "failed to update $CONFIG_FILE"
+
+    echo -e "${C}→${N} Restarting $SERVICE..."
+    sudo systemctl restart "$SERVICE" \
+        || die "failed to restart $SERVICE"
+
+    echo -e "${C}→${N} Waiting for service to come up..."
+    sleep 15
+
+    if systemctl is-active --quiet "$SERVICE"; then
+        echo -e "\n${G}✓ Pump should now be displaying:${N} $basename\n"
+    else
+        echo -e "\n${Y}⚠ Service did not come up cleanly.${N}"
+        echo "  Check: sudo journalctl -u $SERVICE -n 20"
+        return 1
+    fi
+}
+
+# ─── Transcode ────────────────────────────────────────────────────────
+# Transcode source to pump-safe format. Interactive — prompts for fill/fit,
+# handles oversized output with options.
+transcode_source() {
+    local source=""
+
+    # Prompt for source path
+    while [ -z "$source" ]; do
+        echo -ne "${C}Path to source file${N} (paste or drag into terminal): "
+        read -r source
+        # Strip surrounding quotes (drag-drop often adds them)
+        source="${source#\'}"
+        source="${source%\'}"
+        source="${source#\"}"
+        source="${source%\"}"
+        # Strip trailing whitespace/newlines
+        source="${source%% }"
+
+        if [ -z "$source" ]; then
+            echo -e "${Y}(empty — type 'q' to cancel)${N}"
+            continue
+        fi
+        if [ "$source" = "q" ] || [ "$source" = "Q" ]; then
+            return 0
+        fi
+        if [ ! -f "$source" ]; then
+            echo -e "${R}File not found:${N} $source"
+            source=""
+            continue
+        fi
+    done
+
+    # Prompt for fill or fit
+    echo ""
+    echo -e "${B}Fill or fit?${N}"
+    echo -e "  ${G}fill${N} — scale to fill 480×480, crop edges (good for centered subjects)"
+    echo -e "  ${G}fit${N}  — scale to fit inside 480×480, add black bars (preserves full image)"
+    local mode=""
+    while [ -z "$mode" ]; do
+        echo -ne "> "
+        read -r mode
+        case "${mode,,}" in
+            fill|f) mode="fill" ;;
+            fit|t)  mode="fit" ;;
+            q)      return 0 ;;
+            *)      echo -e "${Y}Type 'fill' or 'fit' (or 'q' to cancel).${N}"; mode="" ;;
+        esac
+    done
+
+    # Figure out output path
+    local src_stem="$(basename "${source%.*}")"
+    local suffix="-pump"
+    [ "$mode" = "fit" ] && suffix="-pump-fit"
+    local output="$LIBRARY/${src_stem}${suffix}.mp4"
+
+    mkdir -p "$LIBRARY"
+
+    # Retry loop — start with defaults, offer adjustments if output is too big
+    local duration=$DURATION_SEC
+    local crf=24
+
+    while true; do
+        local vf
+        case "$mode" in
+            fill) vf="scale=w=$RES:h=$RES:force_original_aspect_ratio=increase:flags=lanczos,crop=$RES:$RES,fps=$FPS" ;;
+            fit)  vf="scale=w=$RES:h=$RES:force_original_aspect_ratio=decrease:flags=lanczos,pad=$RES:$RES:(ow-iw)/2:(oh-ih)/2,fps=$FPS" ;;
+        esac
+
+        echo ""
+        echo -e "${C}→${N} Transcoding: $mode mode, ${RES}×${RES}, ${FPS}fps, ${duration}s, CRF $crf"
+        ffmpeg -hide_banner -loglevel error -stats \
+            -stream_loop -1 -i "$source" \
+            -t "$duration" \
+            -an \
+            -c:v libx264 -preset slow -crf "$crf" \
+            -pix_fmt yuv420p -movflags faststart \
+            -vf "$vf" \
+            -y "$output" || { die "ffmpeg failed"; }
+
+        local size=$(get_size "$output")
+        local size_mb=$(fmt_mb "$size")
+
+        echo ""
+        echo -e "${B}Output:${N} $output"
+        echo -e "${B}Size:${N}   ${size_mb} MB"
+
+        # Under warning threshold → done
+        if [ "$size" -le "$SIZE_WARN_BYTES" ]; then
+            echo -e "${G}✓ Under $(fmt_mb $SIZE_WARN_BYTES) MB — added to library.${N}"
+            echo ""
+            return 0
+        fi
+
+        # Over warning threshold — prompt for next action
+        echo ""
+        if [ "$size" -gt "$SIZE_BLOCK_BYTES" ]; then
+            echo -e "${R}⚠ File exceeds $(fmt_mb $SIZE_BLOCK_BYTES) MB — will fail to upload to pump.${N}"
+        else
+            echo -e "${Y}⚠ File exceeds $(fmt_mb $SIZE_WARN_BYTES) MB — unstable, may crash pump.${N}"
+        fi
+
+        echo -e "Options:"
+        echo "  1. Shorten duration (${duration}s → $((duration * 2 / 3))s)"
+        echo "  2. Increase compression (CRF $crf → $((crf + 2)), slightly blurrier)"
+        echo "  3. Accept anyway (keep file, flag in library)"
+        echo "  4. Cancel (discard output, return to menu)"
+
+        local choice=""
+        while [ -z "$choice" ]; do
+            echo -ne "> "
+            read -r choice
+            case "$choice" in
+                1)
+                    duration=$((duration * 2 / 3))
+                    if [ "$duration" -lt 5 ]; then
+                        echo -e "${R}Already at minimum duration. Try CRF instead.${N}"
+                        duration=$DURATION_SEC  # reset
+                        choice=""
+                    fi
+                    ;;
+                2)
+                    crf=$((crf + 2))
+                    if [ "$crf" -gt 32 ]; then
+                        echo -e "${R}CRF already very high. Try shortening instead.${N}"
+                        crf=24  # reset
+                        choice=""
+                    fi
+                    ;;
+                3)
+                    echo -e "${Y}File kept in library but flagged.${N}"
+                    echo ""
+                    return 0
+                    ;;
+                4)
+                    rm -f "$output"
+                    echo -e "${D}Discarded.${N}"
+                    echo ""
+                    return 0
+                    ;;
+                *)
+                    echo -e "${Y}Pick 1, 2, 3, or 4.${N}"
+                    choice=""
+                    ;;
+            esac
+        done
+    done
+}
+
+# ─── Library table ────────────────────────────────────────────────────
+show_library() {
+    mkdir -p "$LIBRARY"
+
+    local files=()
+    while IFS= read -r -d '' f; do
+        files+=("$f")
+    done < <(find "$LIBRARY" -maxdepth 1 -type f \( \
+        -name '*.mp4' -o -name '*.gif' -o -name '*.png' -o \
+        -name '*.jpg' -o -name '*.jpeg' -o -name '*.webp' \
+        \) -print0 | sort -z)
+
+    echo ""
+    echo -e "${B}pumpify${N} v$VERSION  —  AIO LCD content library"
+    echo -e "${D}Library: $LIBRARY${N}"
+    echo ""
+
+    if [ ${#files[@]} -eq 0 ]; then
+        echo -e "${D}(library is empty — use 't' to transcode a source)${N}"
+        echo ""
+        LIBRARY_FILES=()
+        return
+    fi
+
+    # Header
+    printf "  ${B}%-3s %-48s %8s %7s %-10s %s${N}\n" "#" "FILE" "SIZE" "FPS" "RES" "STATUS"
+    echo -e "${D}  $(printf '─%.0s' {1..100})${N}"
+
+    LIBRARY_FILES=()
+    local i=1
+    for f in "${files[@]}"; do
+        local basename="$(basename "$f")"
+        local size=$(get_size "$f")
+        local size_mb=$(fmt_mb "$size")
+        local fps=$(get_fps "$f" | sed 's|/1||')
+        local res=$(get_res "$f")
+        local status=$(inspect_file "$f")
+        [ -z "$status" ] && status="${G}ok${N}"
+
+        # Truncate long filenames for display
+        local display="$basename"
+        if [ ${#display} -gt 48 ]; then
+            display="${display:0:45}..."
+        fi
+
+        printf "  %-3s %-48s %6s MB %5s %-10s " "$i" "$display" "$size_mb" "$fps" "$res"
+        echo -e "$status"
+
+        LIBRARY_FILES+=("$f")
+        i=$((i + 1))
+    done
+
+    echo ""
+}
+
+# ─── Interactive menu ─────────────────────────────────────────────────
+menu_loop() {
+    while true; do
+        show_library
+
+        echo -e "${B}Options:${N}"
+        echo "  #          Push that file to the pump"
+        echo "  t          Transcode a new source into the library"
+        echo "  r          Refresh library listing"
+        echo "  s          Show service status"
+        echo "  q          Quit"
+        echo ""
+        echo -ne "${C}>${N} "
+        read -r input
+
+        case "$input" in
+            q|Q|quit|exit)
+                echo "Goodbye."
+                return 0
+                ;;
+            t|T)
+                transcode_source
+                ;;
+            r|R)
+                continue
+                ;;
+            s|S)
+                echo ""
+                echo -e "${B}Service state:${N} $(systemctl is-active $SERVICE 2>&1)"
+                if [ -r "$CONFIG_FILE" ]; then
+                    echo -e "${B}Current file:${N}"
+                    grep MYAPP_ARGS "$CONFIG_FILE" 2>/dev/null | sed 's/^/  /'
+                fi
+                echo ""
+                echo -ne "${D}(press enter)${N} "
+                read -r _
+                ;;
+            '')
+                continue
+                ;;
+            *[!0-9]*)
+                echo -e "${Y}Unknown option: '$input'${N}"
+                echo ""
+                sleep 1
+                ;;
+            *)
+                # Numeric — pick from library
+                local idx=$((input - 1))
+                if [ "$idx" -lt 0 ] || [ "$idx" -ge "${#LIBRARY_FILES[@]}" ]; then
+                    echo -e "${Y}No file at index $input.${N}"
+                    sleep 1
+                    continue
+                fi
+                local chosen="${LIBRARY_FILES[$idx]}"
+                echo ""
+                echo -e "${C}→${N} Pushing: $(basename "$chosen")"
+                push_to_pump "$chosen" || true
+                echo ""
+                echo -ne "${D}(press enter to continue)${N} "
+                read -r _
+                ;;
+        esac
+    done
+}
+
+# ─── Entry point ──────────────────────────────────────────────────────
+main() {
+    require_cmd ffmpeg ffmpeg
+    require_cmd ffprobe ffmpeg
+    require_cmd systemctl systemd
+    [ -f "$CONFIG_FILE" ] || die "$CONFIG_FILE missing — is galahad2lcd installed?"
+
+    # CLI mode: pumpify push <file>
+    if [ $# -gt 0 ]; then
+        case "$1" in
+            push)
+                shift
+                [ $# -eq 1 ] || die "Usage: pumpify push <file>"
+                push_to_pump "$1"
+                ;;
+            -h|--help|help)
+                cat <<EOF
+pumpify v$VERSION — AIO LCD content library
+
+Usage:
+  pumpify                    Launch interactive menu
+  pumpify push <file>        Push a specific file to the pump
+  pumpify --help             This message
+
+Library:  $LIBRARY/
+Staging:  $STAGING/
+
+Pump rules:
+  - 480×480, 24fps, H.264, no audio
+  - ≤2.5 MB recommended (stable)
+  - ≤3.5 MB hard limit (larger fails to upload)
+  - 30fps ALWAYS crashes the pump — blocked
+EOF
+                ;;
+            --version) echo "pumpify v$VERSION" ;;
+            *) die "Unknown command: $1. Try 'pumpify --help'." ;;
+        esac
+    else
+        # Interactive mode
+        menu_loop
+    fi
+}
+
+main "$@"
